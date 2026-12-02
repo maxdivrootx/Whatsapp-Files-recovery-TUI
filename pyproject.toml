@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "whatsapp-desktop-recovery"
+version = "0.1.0"
+description = "Standalone Windows app (GUI & CLI) to recover verified media and documents from an existing WhatsApp Desktop WebView2 session."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "cryptography>=42.0",
+    "requests>=2.31",
+    "Brotli>=1.2.1,<1.3",
+    "zstd==1.5.7.2",
+    "tzdata>=2024.1",
+    "textual>=0.80",
+    "ccl_chromium_reader @ git+https://github.com/cclgroupltd/ccl_chromium_reader.git",
+]
+
+[project.optional-dependencies]
+build = ["pyinstaller>=6.0"]
+
+[project.scripts]
+wa-recover = "wa_recovery.cli:main"
+wa-recover-gui = "wa_recovery.gui:main"
+wa-tui = "wa_recovery.tui:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

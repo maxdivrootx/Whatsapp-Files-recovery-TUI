@@ -1,0 +1,4 @@
+[console_scripts]
+wa-recover = wa_recovery.cli:main
+wa-recover-gui = wa_recovery.gui:main
+wa-tui = wa_recovery.tui:main
