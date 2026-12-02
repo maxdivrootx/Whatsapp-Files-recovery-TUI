@@ -62,6 +62,31 @@ class RecoveryTests(unittest.TestCase):
     def test_sanitize_name(self) -> None:
         self.assertEqual(sanitize_name('a<b>c:d/e\\f|g?h*i.'), "a_b_c_d_e_f_g_h_i")
 
+    def test_copy_tree_skips_noncritical_locked_files(self) -> None:
+        from unittest.mock import patch
+        from wa_recovery.db_decrypt import _copy_tree
+
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src"
+            dst = Path(td) / "dst"
+            src.mkdir()
+            (src / "LOCK").write_bytes(b"")
+            (src / "0001.ldb").write_bytes(b"data")
+
+            orig_copyfile = __import__("shutil").copyfile
+
+            def fake_copyfile(s, d):
+                if Path(s).name == "LOCK":
+                    raise PermissionError("locked")
+                return orig_copyfile(s, d)
+
+            with patch("wa_recovery.db_decrypt.shutil.copyfile", side_effect=fake_copyfile), patch(
+                "wa_recovery.db_decrypt._copy_win32_shared", return_value=False
+            ):
+                count = _copy_tree(src, dst)
+            self.assertEqual(count, 1)
+            self.assertTrue((dst / "0001.ldb").exists())
+
     def test_recover_chat_attachments_from_cache(self) -> None:
         from wa_recovery.indexeddb_parser import AttachmentRecord, ChatSummary
         from wa_recovery.media_recovery import recover_chat_attachments

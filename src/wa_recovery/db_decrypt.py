@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
+import os
 import shutil
 import sqlite3
+import stat
 import struct
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,10 +42,76 @@ class BackupLayout:
     session_dir_name: str | None = None
 
 
-def _copy_tree(src: Path, dst: Path) -> int:
+NONCRITICAL_LOCK_NAMES = {"LOCK", "LOG", "LOG.old", "applog.txt", "sadRecord.dat"}
+
+
+def _force_remove_readonly(func, path, _exc_info) -> None:
+    try:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    except OSError:
+        pass
+
+
+def _copy_win32_shared(src: Path, dst: Path) -> bool:
+    """Try reading a file with FILE_SHARE_READ|WRITE|DELETE via kernel32 CreateFileW."""
+    kernel32 = ctypes.WinDLL("kernel32.dll")
+    GENERIC_READ = 0x80000000
+    FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+    OPEN_EXISTING = 3
+    INVALID_HANDLE = ctypes.c_void_p(-1).value
+
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.ReadFile.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    kernel32.ReadFile.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    handle = kernel32.CreateFileW(str(src), GENERIC_READ, FILE_SHARE_ALL, None, OPEN_EXISTING, 0, None)
+    if handle == INVALID_HANDLE or not handle:
+        return False
+    try:
+        buf = ctypes.create_string_buffer(65536)
+        read_bytes = wintypes.DWORD(0)
+        with dst.open("wb") as out:
+            while kernel32.ReadFile(handle, buf, 65536, ctypes.byref(read_bytes), None):
+                if read_bytes.value == 0:
+                    break
+                out.write(buf.raw[: read_bytes.value])
+        return True
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _is_noncritical_locked(rel: Path) -> bool:
+    name = rel.name
+    parts = {p.lower() for p in rel.parts}
+    if name in NONCRITICAL_LOCK_NAMES or name.endswith(".db-shm"):
+        return True
+    if parts & {"rotatedlogs", "logq", "cache_data", "cachestorage"}:
+        return True
+    return False
+
+
+def _copy_tree(src: Path, dst: Path, ignore_locked: bool = False) -> int:
     """Copy a directory tree safely without touching source files."""
     if dst.exists():
-        shutil.rmtree(dst)
+        shutil.rmtree(dst, onerror=_force_remove_readonly)
     dst.mkdir(parents=True, exist_ok=True)
     copied = 0
     for item in src.rglob("*"):
@@ -51,8 +121,20 @@ def _copy_tree(src: Path, dst: Path) -> int:
             target.mkdir(parents=True, exist_ok=True)
         elif item.is_file():
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(item, target)
-            copied += 1
+            try:
+                shutil.copyfile(item, target)
+                copied += 1
+            except PermissionError as exc:
+                if _copy_win32_shared(item, target):
+                    copied += 1
+                elif ignore_locked or _is_noncritical_locked(rel):
+                    continue
+                else:
+                    raise PermissionError(
+                        f"Permission denied reading '{item}'. WhatsApp Desktop is likely still running "
+                        "in the background and locking its databases. Close WhatsApp completely "
+                        "(check system tray / Task Manager for WhatsApp.Root.exe) and scan again."
+                    ) from exc
     return copied
 
 
@@ -67,17 +149,17 @@ def create_working_backup(wa_paths: WhatsAppPaths, work_dir: Path) -> BackupLayo
     blob_dst = None
     if wa_paths.indexeddb_blob and wa_paths.indexeddb_blob.is_dir():
         blob_dst = backup_root / "EBWebView" / "IndexedDB" / wa_paths.indexeddb_blob.name
-        _copy_tree(wa_paths.indexeddb_blob, blob_dst)
+        _copy_tree(wa_paths.indexeddb_blob, blob_dst, ignore_locked=True)
 
     cs_dst = None
     if wa_paths.cache_storage and wa_paths.cache_storage.is_dir():
         cs_dst = backup_root / "EBWebView" / "CacheStorage"
-        _copy_tree(wa_paths.cache_storage, cs_dst)
+        _copy_tree(wa_paths.cache_storage, cs_dst, ignore_locked=True)
 
     cache_dst = None
     if wa_paths.http_cache and wa_paths.http_cache.is_dir():
         cache_dst = backup_root / "EBWebView" / "Cache_Data"
-        _copy_tree(wa_paths.http_cache, cache_dst)
+        _copy_tree(wa_paths.http_cache, cache_dst, ignore_locked=True)
 
     return BackupLayout(
         root=backup_root,
