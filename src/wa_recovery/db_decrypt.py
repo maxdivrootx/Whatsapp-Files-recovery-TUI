@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import stat
 import struct
+import subprocess
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
@@ -98,12 +99,28 @@ def _copy_win32_shared(src: Path, dst: Path) -> bool:
         kernel32.CloseHandle(handle)
 
 
+def _copy_robocopy_file(src: Path, dst: Path) -> bool:
+    """Fallback single-file copy via robocopy (tries /B backup mode, then normal)."""
+    for extra in (["/B"], []):
+        try:
+            res = subprocess.run(
+                ["robocopy", str(src.parent), str(dst.parent), src.name, "/R:0", "/W:0", "/NFL", "/NDL", "/NJH", "/NJS", *extra],
+                capture_output=True,
+                timeout=15,
+            )
+            if res.returncode < 8 and dst.exists():
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def _is_noncritical_locked(rel: Path) -> bool:
     name = rel.name
     parts = {p.lower() for p in rel.parts}
     if name in NONCRITICAL_LOCK_NAMES or name.endswith(".db-shm"):
         return True
-    if parts & {"rotatedlogs", "logq", "cache_data", "cachestorage"}:
+    if parts & {"rotatedlogs", "logq", "contactpictures", "cache_data", "cachestorage"}:
         return True
     return False
 
@@ -125,15 +142,15 @@ def _copy_tree(src: Path, dst: Path, ignore_locked: bool = False) -> int:
                 shutil.copyfile(item, target)
                 copied += 1
             except PermissionError as exc:
-                if _copy_win32_shared(item, target):
+                if _copy_win32_shared(item, target) or _copy_robocopy_file(item, target):
                     copied += 1
                 elif ignore_locked or _is_noncritical_locked(rel):
                     continue
                 else:
                     raise PermissionError(
-                        f"Permission denied reading '{item}'. WhatsApp Desktop is likely still running "
-                        "in the background and locking its databases. Close WhatsApp completely "
-                        "(check system tray / Task Manager for WhatsApp.Root.exe) and scan again."
+                        f"Permission denied reading '{item}'. Close WhatsApp Desktop completely "
+                        "(check Task Manager for WhatsApp.Root.exe / msedgewebview2.exe) or try "
+                        "running Terminal as Administrator, then scan again."
                     ) from exc
     return copied
 

@@ -82,7 +82,7 @@ class RecoveryTests(unittest.TestCase):
 
             with patch("wa_recovery.db_decrypt.shutil.copyfile", side_effect=fake_copyfile), patch(
                 "wa_recovery.db_decrypt._copy_win32_shared", return_value=False
-            ):
+            ), patch("wa_recovery.db_decrypt._copy_robocopy_file", return_value=False):
                 count = _copy_tree(src, dst)
             self.assertEqual(count, 1)
             self.assertTrue((dst / "0001.ldb").exists())

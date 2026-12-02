@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import tempfile
+import traceback
 from pathlib import Path
 
 from rich.text import Text
@@ -13,8 +14,13 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Button, Checkbox, DataTable, Footer, Header, Input, Label, RichLog
 
-from .cli import prepare_layout, run_recovery
-from .db_decrypt import BackupLayout
+from .cli import run_recovery
+from .db_decrypt import (
+    BackupLayout,
+    create_working_backup,
+    decrypt_backed_up_databases,
+    layout_from_existing_backup,
+)
 from .indexeddb_parser import AttachmentRecord, ChatSummary, scan_chats_and_attachments
 from .media_recovery import default_dest_dir
 from .win_keys import discover_whatsapp_paths
@@ -205,15 +211,29 @@ class WhatsAppRecoveryTUI(App[None]):
     @work(thread=True)
     def _run_scan_worker(self, backup_dir: Path | None) -> None:
         try:
-            layout, db_status = prepare_layout(backup_dir, self._work_dir)
+            if backup_dir:
+                self.call_from_thread(self._write_log, f"Step 1/4: Using backup folder: {backup_dir}")
+                layout = layout_from_existing_backup(backup_dir, self._work_dir)
+            else:
+                wa_paths = discover_whatsapp_paths()
+                self.call_from_thread(self._write_log, f"Step 1/4: Copying from {wa_paths.package_dir}...")
+                layout = create_working_backup(wa_paths, self._work_dir)
+            self.call_from_thread(self._write_log, f"Step 2/4: Decrypting DB copies in {self._work_dir}...")
+            layout, db_status = decrypt_backed_up_databases(layout)
             self.call_from_thread(
                 self._write_log,
-                f"SQLite integrity OK: {', '.join(sorted(db_status.keys()))}",
+                f"Step 3/4: SQLite integrity OK: {', '.join(sorted(db_status.keys()))}",
             )
+            self.call_from_thread(self._write_log, "Step 4/4: Parsing IndexedDB chats...")
             chats, atts = scan_chats_and_attachments(layout)
             self.call_from_thread(self._on_scan_finished, layout, chats, atts)
         except Exception as exc:
-            self.call_from_thread(self._on_worker_error, f"Scan failed: {exc}")
+            err_file = self._work_dir / "wa_tui_last_error.log"
+            try:
+                err_file.write_text(traceback.format_exc(), encoding="utf-8")
+            except Exception:
+                pass
+            self.call_from_thread(self._on_worker_error, f"Scan failed: {exc} (details: {err_file})")
 
     def _on_scan_finished(
         self,
